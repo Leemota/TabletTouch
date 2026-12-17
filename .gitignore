@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 *.blend1
+/Doc
+/Release

@@ -2,15 +2,20 @@
 
 English | [简体中文](README.md)
 
-Gesture navigation for Blender, built for pen displays and styluses.
-A touch-gesture add-on that drives Blender's 3D viewport from a real touchscreen.
+A pen-display texture-painting helper add-on for Blender.
+It provides gesture navigation, pen colour picking and more.
 It does not take over the mouse, registers no keymaps, overrides no operators and injects no input.
 
 ![Blender](https://img.shields.io/badge/Blender-4.2%2B-orange)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-blue)
-![Version](https://img.shields.io/badge/Version-0.8.0-lightgrey)
+![Version](https://img.shields.io/badge/Version-0.9.0-lightgrey)
+
+
+
 
 ## Gestures
+
+### Gesture navigation
 
 | Input          | Action      |
 | ---            | ---         |
@@ -18,9 +23,17 @@ It does not take over the mouse, registers no keymaps, overrides no operators an
 | Two finger pinch | Zoom the view |
 | Two finger drag | Orbit the view |
 
-## Pen: pick a colour with the third button
+### Touch is not treated as a mouse button
+With this option checked in the N panel, a touch tap in the 3D viewport is no longer treated as a mouse click.
 
+## Pen
+
+### Pick a colour with the third button
 **Hold the pen's third button and tap the screen** to pick a colour.
+
+### Paint only where the stroke starts
+With this option checked in the N panel, paint is applied only to mesh faces within reach of the pen tip, so it never reaches distant geometry behind them.
+Known limitation: viewport overlays must be turned off; otherwise the masked area flashes white.
 
 ## Sidebar panel (N panel)
 
@@ -55,6 +68,7 @@ the hook is not installed.
 | Restore selection after drag | On | Blender runs a click when the finger lifts; its selection is rolled back so a drag only moves the view |
 | Write debug log | Off | Writes `%TEMP%\tablet_touch.log` |
 | Intercept touch | Off | The same switch as row 2 of the sidebar panel; when on, touch in the viewport no longer selects |
+| Paint only where the stroke starts | Off | In Texture Paint, at pen-down the brush footprint is sampled and only the nearby hit faces (same depth band) are masked through Face Selection Masking, so the stroke never touches distant surfaces that overlap on screen. Checking the option turns viewport overlays off once (to avoid Blender's white face-mask flash); you can turn them back on manually afterwards and they will not be forced off again. The mask is restored on pen-up, and nothing is ray-cast while hovering |
 | Sidebar gestures | On | The sidebar (N panel) strip sits over the right edge of the viewport and is not counted as canvas by default; when on, two fingers there also zoom and orbit, while one finger still taps the panel |
 | Single-finger pan on sidebar | Off | Also counts one finger on the sidebar as panning. The cost is that dragging the colour picker or a slider moves the view too |
 | Pen pick button | Any pen button | Only useful for pens whose buttons are promoted to mouse buttons; this machine's pen runs on the pointer path, where every barrel button is accepted — see the section above |

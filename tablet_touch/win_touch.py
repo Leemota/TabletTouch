@@ -268,6 +268,11 @@ if IS_WINDOWS:
     user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     user32.GetWindowLongW.restype = ctypes.c_long
     user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    try:
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    except AttributeError:
+        pass
 else:
     HAS_GET_POINTER_TYPE = False
     HAS_WINDOW_FEEDBACK = False
@@ -308,6 +313,19 @@ class TouchContacts:
         self.pen_suppress_until = 0.0  # 吞消息的超时保护：收不到抬笔也不会把笔卡死
         self.pen_contact_done = False  # 这一"贴"屏幕上已经取过色了
         self.pen_was_contact = False   # 上一条消息里笔尖是否贴着屏幕（判"刚离屏"）
+        # 笔尖当前位置 / 是否贴屏（倾角：纹理绘制时用来判断"正在落笔"）
+        self.pen_x = None
+        self.pen_y = None
+        self.pen_hwnd = None
+        self.pen_contact = False
+        self.pen_t = 0.0
+        # 「只在落笔处绘制」：bpy 侧置 True 时，把笔/鼠标的按下先暂扣起来，
+        # 等 timer 把面遮罩设好后再放行（否则落笔时遮罩还没生效，而且
+        # 笔画进行中改网格选区会让 Blender 投影绘制的缓存失效崩溃）。
+        self.paint_lock_defer = False
+        self.deferred_down = None    # (hwnd, msg, wparam, lparam)
+        self.deferred_up = None      # 还没放行就抬笔时的抬起消息
+        self.deferred_pos = None     # 按下时的客户区物理像素 (x, y)
         self.intercepted = 0        # 被「拦截触摸」吞掉的次数（诊断用）
         self.debug = False          # 把看到的输入消息写进日志（排查"拦截没生效"用）
         self.dbg_count = 0          # 调试日志里 MOUSEMOVE 的抽样计数
@@ -402,6 +420,19 @@ def _lparam_xy(lparam):
         return x, y
     except Exception:
         return 0, 0
+
+
+def _pointer_client_xy(hwnd, lparam):
+    """WM_POINTER 消息 lParam 里的坐标是屏幕坐标，转成客户区坐标。"""
+    x, y = _lparam_xy(lparam)
+    if IS_WINDOWS and hwnd:
+        try:
+            pt = wintypes.POINT(int(x), int(y))
+            if user32.ScreenToClient(ctypes.c_void_p(hwnd), ctypes.byref(pt)):
+                return int(pt.x), int(pt.y)
+        except Exception:
+            pass
+    return x, y
 
 
 def expire_contacts():
@@ -642,6 +673,49 @@ def screen_pixel(sx, sy):
             pass
 
 
+def left_button_down():
+    """物理/提升的左键当前是否按着（用 GetAsyncKeyState，拿不到按 False）。"""
+    if not IS_WINDOWS:
+        return False
+    try:
+        return bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+    except Exception:
+        return False
+
+
+def take_deferred():
+    """取走暂扣的按下/抬起消息，返回 (down, up, pos)。"""
+    state = STATE
+    if state is None:
+        return None, None, None
+    down = state.deferred_down
+    up = state.deferred_up
+    pos = state.deferred_pos
+    state.deferred_down = None
+    state.deferred_up = None
+    state.deferred_pos = None
+    return down, up, pos
+
+
+def replay_deferred(down, up):
+    """把暂扣的窗口消息直接交给 GHOST 原来的窗口过程（在 bpy 主线程里调用）。"""
+    if not IS_WINDOWS:
+        return
+    for item in (down, up):
+        if not item:
+            continue
+        try:
+            hwnd, msg, wparam, lparam = item
+            old = _old_procs.get(hwnd)
+            if not old:
+                continue
+            user32.CallWindowProcW(ctypes.c_void_p(old), ctypes.c_void_p(hwnd),
+                                   int(msg), ctypes.c_size_t(int(wparam) & 0xFFFFFFFFFFFFFFFF),
+                                   ctypes.c_ssize_t(int(lparam)))
+        except Exception:
+            log.debug("replay_deferred 异常", exc_info=True)
+
+
 def _cursor_screen():
     """系统光标在屏幕上的位置（物理像素，左上角为原点）；拿不到返回 (None, None)。"""
     if not IS_WINDOWS:
@@ -718,7 +792,7 @@ def _intercept_pointer(state, hwnd, msg, lparam, wparam):
     """手指走 WM_POINTER 这条路时，鼠标层一条消息都收不到，只能在这里拦。"""
     if _pointer_kind(wparam) != PT_TOUCH:
         return False
-    px, py = _lparam_xy(lparam)
+    px, py = _pointer_client_xy(hwnd, lparam)
     if msg in (WM_POINTERDOWN, WM_POINTERENTER):
         return _hit_own(state, hwnd, px, py)
     return _hit_own(state, hwnd, px, py) or _own_active()
@@ -763,6 +837,73 @@ def _dispatch(hwnd, msg, wparam, lparam):
             if msg == WM_TOUCH:
                 _handle_touch(hwnd, wparam, lparam)
                 return 0
+            if msg in (WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP) \
+                    and _pointer_kind(wparam) == PT_PEN:
+                # 记录笔尖位置和接触状态（供“只在落笔处绘制”用）。
+                # 这里一个消息都不改，只旁听——除了下面需要暂扣落笔的情况。
+                try:
+                    px, py = _pointer_client_xy(hwnd, lparam)
+                    down, pflags, _penf, pressure = _pen_barrel(wparam)
+                    contact = bool(pressure > 0) or bool(pflags & POINTER_FLAG_INCONTACT)
+                    if msg == WM_POINTERUP:
+                        contact = False
+                    elif msg == WM_POINTERDOWN:
+                        contact = True
+                    state.pen_x, state.pen_y = float(px), float(py)
+                    state.pen_hwnd = hwnd
+                    state.pen_contact = contact
+                    state.pen_t = time.perf_counter()
+                    # 落笔暂扣：等 bpy timer 设好面遮罩后由 replay_deferred 放行。
+                    # 按着杆键时不扣，留给下面「笔取色」的拦截逻辑。
+                    if msg == WM_POINTERDOWN and state.paint_lock_defer \
+                            and state.deferred_down is None and not down:
+                        state.deferred_down = (hwnd, msg, int(wparam), int(lparam))
+                        state.deferred_up = None
+                        state.deferred_pos = (float(px), float(py))
+                        return 0
+                    if state.deferred_down is not None:
+                        if msg == WM_POINTERUPDATE and contact:
+                            return 0
+                        if msg == WM_POINTERUP:
+                            state.deferred_up = (hwnd, msg, int(wparam), int(lparam))
+                            return 0
+                except Exception:
+                    pass
+            if msg in (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP):
+                try:
+                    kind = _promoted_kind()
+                    if kind == "pen":
+                        px, py = _lparam_xy(lparam)
+                        state.pen_x, state.pen_y = float(px), float(py)
+                        state.pen_hwnd = hwnd
+                        state.pen_t = time.perf_counter()
+                        if msg == WM_LBUTTONDOWN:
+                            state.pen_contact = True
+                        elif msg == WM_LBUTTONUP:
+                            state.pen_contact = False
+                    # 真鼠标左键落笔也一样先暂扣（暂存指针落下时同时吞掉提升的
+                    # 笔鼠标消息，免得 Blender 抢先开始笔画）
+                    if state.deferred_down is not None:
+                        if msg in (WM_MOUSEMOVE, WM_LBUTTONDOWN):
+                            return 0
+                        if msg == WM_LBUTTONUP:
+                            state.deferred_up = (hwnd, msg, int(wparam), int(lparam))
+                            return 0
+                    if kind == "mouse":
+                        px, py = _lparam_xy(lparam)
+                        if msg == WM_LBUTTONDOWN and state.paint_lock_defer \
+                                and state.deferred_down is None:
+                            state.deferred_down = (hwnd, msg, int(wparam), int(lparam))
+                            state.deferred_up = None
+                            state.deferred_pos = (float(px), float(py))
+                            return 0
+                        if msg == WM_MOUSEMOVE and state.deferred_down is not None:
+                            return 0
+                        if msg == WM_LBUTTONUP and state.deferred_down is not None:
+                            state.deferred_up = (hwnd, msg, int(wparam), int(lparam))
+                            return 0
+                except Exception:
+                    pass
             if msg in (WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP) \
                     and _pointer_kind(wparam) == PT_PEN \
                     and state.pen_pick_button not in (None, '', 'OFF'):
@@ -883,6 +1024,11 @@ def _dispatch(hwnd, msg, wparam, lparam):
                 state.own_hwnd = None
                 state.own_until = 0.0
                 state.press_pt.clear()
+                state.pen_contact = False
+                # 暂扣的落笔还没放行就失焦：直接作废，别再补发
+                state.deferred_down = None
+                state.deferred_up = None
+                state.deferred_pos = None
             elif msg in _SWALLOW_MSGS and state.swallow_touch_mouse:
                 # 只吞"同一个主窗口里、3D 画布上那一笔"的鼠标移动，避免手指拖动
                 # 被 Blender 当成框选/拖拽。按下和抬起照常透传：
@@ -1023,6 +1169,9 @@ def unhook_all():
         _hooked.pop(hwnd, None)
     if STATE is not None:
         STATE.contacts.clear()
+        STATE.deferred_down = None
+        STATE.deferred_up = None
+        STATE.deferred_pos = None
 
 
 def prune():

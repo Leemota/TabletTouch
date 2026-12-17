@@ -344,9 +344,10 @@ class VIEW3D_PT_tablet_touch(bpy.types.Panel):
         tail.operator("tablet_touch.redo", text="", icon='LOOP_FORWARDS')
         tail.operator_menu_enum("object.mode_set", "mode", text=_mode_label(context))
 
-        # 2) 拦截触摸
+        # 2) 拦截触摸 / 只在落笔处绘制
         if prefs is not None:
             layout.prop(prefs, "intercept_touch", text="拦截触摸")
+            layout.prop(prefs, "paint_lock", text="只在落笔处绘制")
 
         layout.separator(factor=0.6)
 

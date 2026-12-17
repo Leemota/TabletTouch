@@ -35,6 +35,17 @@ _STRINGS = {
         "machine can still select objects, its clicks come from Windows Ink "
         "pointer messages, so turn this on. If gestures stop working, turn it "
         "back off.",
+    "只在落笔处绘制": "Paint only where the stroke starts",
+    "纹理绘制时，在落笔瞬间按笔刷大小检测笔尖附近的网格面并自动打开「面选择遮罩」，"
+    "整笔只画这几个面，不会画到屏幕上重叠的远处网格；勾选本项时会自动关闭一次视口叠加层"
+    "（避免面遮罩的白色蒙版晃眼），之后可自行重新打开，不会再被强行关闭；抬笔恢复选区，悬停时不做检测":
+        "In Texture Paint, at pen-down the brush footprint is sampled and only the "
+        "nearby hit faces (same depth band) are masked through Face Selection "
+        "Masking, so the stroke never touches distant surfaces that overlap on "
+        "screen. Checking the option turns viewport overlays off once (to avoid "
+        "Blender's white face-mask flash); you can turn them back on manually "
+        "afterwards and they will not be forced off again. The mask is restored "
+        "on pen-up, and nothing is ray-cast while hovering.",
 
     # ---------------------------------------------------------- 偏好设置：速度
     "平移速度": "Pan speed",

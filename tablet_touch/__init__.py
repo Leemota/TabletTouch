@@ -18,12 +18,12 @@ import time
 
 import bpy
 
-from . import gesture, i18n, panel, win_touch
+from . import gesture, i18n, paint_lock, panel, win_touch
 
 bl_info = {
     "name": "Tablet Touch",
     "author": "local",
-    "version": (0, 8, 0),
+    "version": (0, 9, 0),
     "blender": (4, 2, 0),
     "location": "3D 视图 > 侧栏（N）> Tablet Touch / 3D View > Sidebar (N) > Tablet Touch",
     "description": "触屏手势导航：单指平移 / 双指开合缩放 / 双指滑动环绕；"
@@ -107,6 +107,14 @@ class TabletTouchPreferences(bpy.types.AddonPreferences):
                     "也不会弹出菜单；面板、工具栏等界面上的触摸照常可用",
         update=lambda self, context: _apply_settings(),
     )
+    paint_lock: bpy.props.BoolProperty(
+        name="只在落笔处绘制",
+        default=False,
+        description="纹理绘制时，在落笔瞬间按笔刷大小检测笔尖附近的网格面并自动打开「面选择遮罩」，"
+                    "整笔只画这几个面，不会画到屏幕上重叠的远处网格；勾选本项时会自动关闭一次视口叠加层"
+                    "（避免面遮罩的白色蒙版晃眼），之后可自行重新打开，不会再被强行关闭；抬笔恢复选区，悬停时不做检测",
+        update=lambda self, context: _apply_settings(),
+    )
     intercept_pointer: bpy.props.BoolProperty(
         name="同时拦截指针消息",
         default=False,
@@ -169,6 +177,7 @@ class TabletTouchPreferences(bpy.types.AddonPreferences):
         col.prop(self, "intercept_touch")
         if self.intercept_touch:
             col.prop(self, "intercept_pointer")
+        col.prop(self, "paint_lock")
         if self.intercept_touch and win_touch.STATE is not None:
             col.label(text=i18n.t("已拦截触摸派生鼠标：{}").format(
                 win_touch.STATE.intercepted), icon='INFO')
@@ -209,6 +218,7 @@ def _apply_settings():
     gesture.SETTINGS.restore_selection = p.tap_click
     gesture.SETTINGS.sidebar_gestures = p.sidebar_gestures
     gesture.SETTINGS.sidebar_single = p.sidebar_single
+    paint_lock.set_enabled(p.paint_lock)
     if win_touch.STATE is not None:
         win_touch.STATE.palm_size = p.palm_size
         win_touch.STATE.swallow_touch_mouse = p.swallow_touch_mouse
@@ -257,6 +267,7 @@ def _timer():
     try:
         if win_touch.IS_WINDOWS and win_touch.STATE is not None and win_touch.STATE.enabled:
             gesture.tick()
+            paint_lock.tick()
             now = time.perf_counter()
             if now - _last_scan > _SCAN_EVERY:
                 _last_scan = now
@@ -376,6 +387,7 @@ def unregister():
     if win_touch.IS_WINDOWS:
         win_touch.unhook_all()
     gesture.reset()
+    paint_lock.release()
     try:
         panel.unregister()
     except Exception:

@@ -150,26 +150,48 @@ def apply_zoom(rv3d, ratio):
 
 
 def apply_orbit(rv3d, dx, dy):
-    """dx/dy 为 UI 像素位移：双指一起滑 = 转桌式环绕。"""
+    """dx/dy 为 UI 像素位移：双指一起滑 = 转桌式环绕。
+
+    俯仰会被夹住，不让镜头翻过极点：一直往上/往下拖时，越过正上方（或正下方）
+    的瞬间画面会整个倒过来，看起来就是视角"乱跳"。留一点余量（相机 up 的 z
+    分量不低于 _ORBIT_UP_MIN），视觉效果和 Blender 自带的转桌环绕一致。
+    """
     dx *= SETTINGS.rotate_speed
     dy *= SETTINGS.rotate_speed
     if abs(dx) < 1e-6 and abs(dy) < 1e-6:
         return
     try:
-        right = (rv3d.view_matrix.inverted().to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()
+        R = rv3d.view_rotation.to_matrix()
+        right = (R @ Vector((1.0, 0.0, 0.0))).normalized()
         rz = Matrix.Rotation(-dx, 3, 'Z')
-        rp = Matrix.Rotation(dy, 3, right)
-        rot = rz @ rp @ rv3d.view_rotation.to_matrix()
+        rot = rz @ Matrix.Rotation(dy, 3, right) @ R
+        up_old = R @ Vector((0.0, 1.0, 0.0))
+        up_new = rot @ Vector((0.0, 1.0, 0.0))
+        # 只有"本来朝上、这一下要翻过去"才夹；已经倒置的视角不干预
+        if up_old.z > _ORBIT_UP_MIN and up_new.z < _ORBIT_UP_MIN:
+            lo, hi = 0.0, 1.0
+            for _ in range(12):
+                mid = (lo + hi) * 0.5
+                r_mid = rz @ Matrix.Rotation(dy * mid, 3, right) @ R
+                if (r_mid @ Vector((0.0, 1.0, 0.0))).z >= _ORBIT_UP_MIN:
+                    lo = mid
+                else:
+                    hi = mid
+            rot = rz @ Matrix.Rotation(dy * lo, 3, right) @ R
         rv3d.view_rotation = rot.to_quaternion()
     except Exception:
         pass
+
+
+_ORBIT_UP_MIN = 0.02     # 俯仰极限：相机 up 的 z 分量下限（≈ 离正上方 1.1°）
+_ORBIT_MAX_STEP = 120.0  # UI px：单帧质心跳变超过它视为触点异常，重新对基准而不是硬转
 
 
 # ---------------------------------------------------------------- 会话状态机
 class _Session:
     __slots__ = ("mode", "peak", "ignored", "last_c", "last_spread",
                  "area_rect", "t0", "frames", "start_c", "travel", "sel_before",
-                 "base_c", "base_spread", "fixed")
+                 "base_c", "base_spread", "fixed", "last_ids", "stale")
 
     def __init__(self):
         self.reset()
@@ -189,6 +211,8 @@ class _Session:
         self.base_c = (0.0, 0.0)  # 判定基准：双指起手时的质心
         self.base_spread = 0.0    # 判定基准：双指起手时的距离（也是缩放比值的分母）
         self.fixed = False        # 判定已经修正过一次（不再来回改）
+        self.last_ids = None      # 上一帧参与运算的触点 id 集合
+        self.stale = False        # 双指期间掉过手指：等凑齐后重新对基准
 
 
 SESSION = _Session()
@@ -244,7 +268,7 @@ def _switch_two(mode, c, spread, why):
     _log.info("双指改判=%s（%s）", mode, why)
 
 
-def _reaquire(points):
+def _reaquire(points, ids=None):
     """换基准：质心/距离重新取，判定基准也换到当前帧。"""
     c, spread = _centroid_spread(points)
     SESSION.last_c = c
@@ -252,6 +276,8 @@ def _reaquire(points):
     SESSION.base_c = (c[0], c[1])
     SESSION.base_spread = spread
     SESSION.fixed = False
+    SESSION.last_ids = ids
+    SESSION.stale = False
 
 
 def _area_from_rect(rect):
@@ -505,6 +531,9 @@ def tick():
     points = _contacts_to_window_ui(contacts, state.client_size)
     if not points:
         return
+    # 参与这一帧运算的触点 id：中途换手指/掉指再落回时，id 集合会变，
+    # 必须重新对基准，不能把新质心直接减去旧的 last_c（那一下就是视角猛跳）
+    ids = tuple(sorted(contacts.keys()))
 
     if SESSION.mode is None:
         if SESSION.ignored:
@@ -530,7 +559,7 @@ def tick():
         _log.info("手势开始 触点=%d 模式=%s 位置=(%.0f, %.0f) 面积=%s",
                   n, SESSION.mode, points[0][0], points[0][1],
                   [round(p[2]) for p in points])
-        _reaquire(points)
+        _reaquire(points, ids)
         SESSION.t0 = time.perf_counter()
         SESSION.frames = 0
         SESSION.start_c = (points[0][0], points[0][1])
@@ -542,7 +571,7 @@ def tick():
         SESSION.peak = n
         SESSION.mode = _mode_for_count(n)
         _log.info("触点数升到 %d，模式=%s", n, SESSION.mode)
-        _reaquire(points)
+        _reaquire(points, ids)
         return
 
     if SESSION.mode == 'MULTI':
@@ -551,15 +580,18 @@ def tick():
         if n == 2:
             SESSION.mode = 'TWO'
             _log.info("触点降到 2，重新判定双指动作")
-            _reaquire(points)
+            _reaquire(points, ids)
         return
 
-    # 峰值模式下，指头数量不够就只更新基准，不动视图
+    # 峰值模式下，指头数量不够就原地暂停，不动视图。
+    # 注意不能拿剩下的那一根手指的位置去更新 last_c：等第二根手指再落下时，
+    # 双指质心与单指位置天然差着半个指距，一减就是几十像素的假位移，
+    # 直接表现为"双指旋转时视野突然乱跳"。
     need = {'PAN': 1, 'TWO': 2, 'ZOOM': 2, 'ORBIT': 2}[SESSION.mode]
     c, spread = _centroid_spread(points)
 
     if n < need:
-        SESSION.last_c, SESSION.last_spread = c, spread
+        SESSION.stale = True
         return
 
     tgt = _area_from_rect(SESSION.area_rect)
@@ -569,6 +601,18 @@ def tick():
     area, region = tgt
     rv3d = area.spaces.active.region_3d
     if rv3d is None:
+        return
+
+    if SESSION.last_c is None or SESSION.stale or (
+            SESSION.last_ids is not None and ids != SESSION.last_ids):
+        # 掉指后重新凑齐 / 中途换了一根手指：这一帧只重新对基准，不产生位移
+        SESSION.last_c = c
+        SESSION.last_spread = spread
+        if SESSION.mode in ('TWO', 'ZOOM', 'ORBIT'):
+            SESSION.base_c = (c[0], c[1])
+            SESSION.base_spread = spread
+        SESSION.last_ids = ids
+        SESSION.stale = False
         return
 
     dx = c[0] - SESSION.last_c[0]
@@ -581,6 +625,7 @@ def tick():
         # 所以几像素就能定，不用再把手指按住干等
         SESSION.last_c = c
         SESSION.last_spread = spread
+        SESSION.last_ids = ids
         mv, sv = _two_distance(c, spread)
         decided = _decide_two_finger(mv, sv)
         if decided is None:
@@ -629,6 +674,13 @@ def tick():
     elif SESSION.mode == 'ZOOM':
         if SESSION.last_spread > 1.0 and spread > 1.0:
             ratio = spread / SESSION.last_spread
+            if ratio > 3.0 or ratio < 1.0 / 3.0:
+                # 单帧距离翻几倍：触点异常（掉点/跳点），重新对基准
+                _log.info("缩放跳变已忽略 ratio=%.2f", ratio)
+                SESSION.last_c, SESSION.last_spread = c, spread
+                SESSION.base_c, SESSION.base_spread = (c[0], c[1]), spread
+                SESSION.last_ids = ids
+                return
             if abs(ratio - 1.0) > 1e-5:
                 apply_zoom(rv3d, ratio)
                 STATS["zoom"] += 1
@@ -636,6 +688,14 @@ def tick():
                 win_touch.STATE.dragging = True
     else:
         if abs(dx) >= SETTINGS.min_move or abs(dy) >= SETTINGS.min_move:
+            if math.hypot(dx, dy) > _ORBIT_MAX_STEP:
+                # 单帧质心跳这么远不可能是手指真的滑出来的：多半是掉点/跳点，
+                # 这一帧不转，直接把基准挪到当前位置，避免视角猛地甩一下
+                _log.info("旋转跳变已忽略 dx=%.1f dy=%.1f", dx, dy)
+                SESSION.last_c, SESSION.last_spread = c, spread
+                SESSION.base_c, SESSION.base_spread = (c[0], c[1]), spread
+                SESSION.last_ids = ids
+                return
             apply_orbit(rv3d, dx, dy)
             STATS["orbit"] += 1
             dirty = True
@@ -650,6 +710,7 @@ def tick():
 
     SESSION.last_c = c
     SESSION.last_spread = spread
+    SESSION.last_ids = ids
 
 
 def _snapshot_selection():
